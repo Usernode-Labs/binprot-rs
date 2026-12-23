@@ -426,13 +426,26 @@ impl<T: BinProtRead> BinProtRead for Arc<T> {
     }
 }
 
+/// Upper bound for the memory reserved from a length that was read from the
+/// input but not yet backed by any item.
+const MAX_INITIAL_RESERVATION_BYTES: usize = 1024 * 1024;
+
+/// Capacity to reserve before reading `len` items of type `T`.
+///
+/// `len` is untrusted: a few bytes can claim any length. The vector grows past
+/// this capacity as items are actually read.
+fn initial_capacity<T>(len: u64) -> usize {
+    let max_items = MAX_INITIAL_RESERVATION_BYTES / std::mem::size_of::<T>().max(1);
+    usize::try_from(len).map_or(max_items, |len| len.min(max_items))
+}
+
 impl<T: BinProtRead> BinProtRead for Vec<T> {
     fn binprot_read<R: Read + ?Sized>(r: &mut R) -> Result<Self, Error>
     where
         Self: Sized,
     {
         let len = int::read_nat0(r)?;
-        let mut v: Vec<T> = Vec::with_capacity(len as usize);
+        let mut v: Vec<T> = Vec::with_capacity(initial_capacity::<T>(len));
         for _i in 0..len {
             let item = T::binprot_read(r)?;
             v.push(item)
@@ -450,7 +463,7 @@ impl BinProtRead for Vec<f32> {
         Self: Sized,
     {
         let len = int::read_nat0(r)?;
-        let mut v: Vec<f32> = Vec::with_capacity(len as usize);
+        let mut v: Vec<f32> = Vec::with_capacity(initial_capacity::<f32>(len));
         for _i in 0..len {
             let item = r.read_f32::<byteorder::NativeEndian>()?;
             v.push(item)
@@ -562,9 +575,12 @@ impl BinProtRead for BufferWithLen {
     where
         Self: Sized,
     {
-        let len = Nat0::binprot_read(r)?;
-        let mut buf: Vec<u8> = vec![0u8; len.0 as usize];
-        r.read_exact(&mut buf)?;
+        let len = Nat0::binprot_read(r)?.0;
+        let mut buf: Vec<u8> = Vec::with_capacity(initial_capacity::<u8>(len));
+        // `read_to_end` grows the buffer from the bytes that are really there.
+        if r.take(len).read_to_end(&mut buf)? as u64 != len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
         Ok(BufferWithLen(buf))
     }
 }
